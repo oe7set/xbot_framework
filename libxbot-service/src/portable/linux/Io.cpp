@@ -55,7 +55,15 @@ void runIo(void* arg) {
       if (used_data - sizeof(datatypes::XbotHeader) != header->payload_size) {
         // TODO: In order to allow chaining of xBot packets in the future,
         // this needs to be adapted. (scan and split packets)
-        ULOG_ERROR("Packet header size does not match actual packet size.");
+        // Log the header details so a recurring mismatch can be diagnosed in the
+        // field instead of just seeing the generic message: which service and
+        // message type it claims to be, and by how much the sizes disagree
+        // (truncated/oversized datagram vs. a genuinely corrupt header).
+        ULOG_ERROR(
+            "Packet header size does not match actual packet size. "
+            "service_id=%u msg_type=%u proto=%u declared_payload=%u actual_payload=%d total_bytes=%u",
+            (unsigned)header->service_id, (unsigned)header->message_type, (unsigned)header->protocol_version,
+            (unsigned)header->payload_size, (int)(used_data - sizeof(datatypes::XbotHeader)), (unsigned)used_data);
         packet::freePacket(packet);
         continue;
       }
