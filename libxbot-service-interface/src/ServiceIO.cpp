@@ -22,7 +22,7 @@ using namespace xbot::serviceif;
  */
 std::map<uint16_t, std::unique_ptr<ServiceState> > endpoint_map_{};
 
-// Protects inverse_endpoint_map_, endpoint_map_ and instance_
+// Protects inverse_endpoint_map_, endpoint_map_, registered_callbacks_ and instance_
 std::recursive_mutex state_mutex_{};
 ServiceIOImpl *instance_ = nullptr;
 
@@ -36,24 +36,56 @@ std::chrono::time_point<std::chrono::steady_clock> last_check_{std::chrono::seco
 // keep a list of callbacks for each service
 std::map<uint16_t, std::vector<ServiceIOCallbacks *> > registered_callbacks_{};
 
-bool ServiceIOImpl::OnServiceDiscovered(uint16_t service_id) {
+bool ServiceIOImpl::HasInterest(uint16_t service_id) {
   std::unique_lock lk{state_mutex_};
+  const auto it = registered_callbacks_.find(service_id);
+  return it != registered_callbacks_.end() && !it->second.empty();
+}
+
+void ServiceIOImpl::EnsureServiceState(uint16_t service_id) {
+  std::unique_lock lk{state_mutex_};
+  // Only manage (and later claim) services we have a registered interface for
+  // and that have a valid, reachable endpoint.
+  if (!HasInterest(service_id)) {
+    return;
+  }
 
   uint32_t service_ip = 0;
   uint16_t service_port = 0;
-
-  if (service_discovery->GetEndpoint(service_id, service_ip, service_port) && service_ip != 0 && service_port != 0) {
-    // Got valid endpoint, create a state
-    if (endpoint_map_.contains(service_id)) {
-      spdlog::warn(
-          "[ID={}] Service state already exists, overwriting with new state. "
-          "This might have unforseen consequences.",
-          service_id);
-      endpoint_map_.erase(service_id);
-    }
-    std::unique_ptr<ServiceState> state = std::make_unique<ServiceState>();
-    endpoint_map_.emplace(service_id, std::move(state));
+  if (!service_discovery->GetEndpoint(service_id, service_ip, service_port) || service_ip == 0 || service_port == 0) {
+    return;
   }
+
+  // Already managed, keep the existing state (don't reset the claim).
+  if (endpoint_map_.contains(service_id)) {
+    return;
+  }
+
+  // Create the state. The claim itself is sent from the RunIo loop.
+  endpoint_map_.emplace(service_id, std::make_unique<ServiceState>());
+}
+
+bool ServiceIOImpl::OnServiceDiscovered(uint16_t service_id) {
+  std::unique_lock lk{state_mutex_};
+
+  // Services without a registered interface are kept in ServiceDiscovery, but
+  // we don't create state or claim them here.
+  if (!HasInterest(service_id)) {
+    return true;
+  }
+
+  // A fresh advertisement for a service we already track means the service
+  // likely rebooted (and re-advertised before we timed it out). Drop the stale
+  // state so it gets re-claimed with a clean ServiceState.
+  if (endpoint_map_.contains(service_id)) {
+    spdlog::warn(
+        "[ID={}] Service state already exists, overwriting with new state. "
+        "This might have unforseen consequences.",
+        service_id);
+    endpoint_map_.erase(service_id);
+  }
+
+  EnsureServiceState(service_id);
 
   return true;
 }
@@ -98,11 +130,18 @@ void ServiceIOImpl::RegisterCallbacks(uint16_t service_id, ServiceIOCallbacks *c
 
   // add the callbacks
   vector.push_back(callbacks);
+
+  // An interface just registered interest in this service. If the service was
+  // already discovered, create its state now so the RunIo loop claims it.
+  // (Handles the case where the interface registers after discovery.)
+  EnsureServiceState(service_id);
 }
 
 void ServiceIOImpl::UnregisterCallbacks(ServiceIOCallbacks *callbacks) {
   std::unique_lock lk{state_mutex_};
-  for (auto [service_id, callback_list] : registered_callbacks_) {
+  for (auto it = registered_callbacks_.begin(); it != registered_callbacks_.end();) {
+    const auto service_id = it->first;
+    auto &callback_list = it->second;
     for (auto cb_it = callback_list.begin(); cb_it != callback_list.end();) {
       if (*cb_it == callbacks) {
         // Erase
@@ -111,6 +150,13 @@ void ServiceIOImpl::UnregisterCallbacks(ServiceIOCallbacks *callbacks) {
         // Skip
         ++cb_it;
       }
+    }
+
+    if (callback_list.empty()) {
+      endpoint_map_.erase(service_id);
+      it = registered_callbacks_.erase(it);
+    } else {
+      ++it;
     }
   }
 }
@@ -143,36 +189,46 @@ void ServiceIOImpl::RunIo() {
         std::chrono::seconds(1)) {
       last_check_ = std::chrono::steady_clock::now();
       spdlog::debug("running checks");
-      std::unique_lock lk{state_mutex_};
-      // Claim all unclaimed services and check for timeouts.
-      for (auto it = endpoint_map_.begin(); it != endpoint_map_.end(); /* no increment */) {
-        const uint16_t service_id = it->first;
-        if (!it->second->claimed_successfully_) {
-          ClaimService(service_id);
-          ++it;
-        } else {
-          // Check for timeout
-          if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                                    it->second->last_heartbeat_received_) >
-              std::chrono::microseconds(config::default_heartbeat_micros + config::heartbeat_jitter)) {
-            spdlog::warn("[ID={}] Service timed out, removing service.", service_id);
-
-            // Drop service from discovery, so that it will get
-            // rediscovered later
-            service_discovery->DropService(service_id);
-
-            // Notify callbacks for that service
-            if (const auto cb_it = registered_callbacks_.find(service_id); cb_it != registered_callbacks_.end()) {
-              for (const auto &cb : cb_it->second) {
-                cb->OnServiceDisconnected(service_id);
-              }
-            }
-
-            it = endpoint_map_.erase(it);
-          } else {
-            // No timeout, go to next
+      std::vector<uint16_t> services_to_claim;
+      std::vector<std::pair<uint16_t, std::vector<ServiceIOCallbacks *>>> timed_out_services;
+      {
+        std::unique_lock lk{state_mutex_};
+        // Claim all unclaimed services and check for timeouts.
+        for (auto it = endpoint_map_.begin(); it != endpoint_map_.end(); /* no increment */) {
+          const uint16_t service_id = it->first;
+          if (!it->second->claimed_successfully_) {
+            services_to_claim.push_back(service_id);
             ++it;
+          } else {
+            // Check for timeout
+            if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                      it->second->last_heartbeat_received_) >
+                std::chrono::microseconds(config::default_heartbeat_micros + config::heartbeat_jitter)) {
+              spdlog::warn("[ID={}] Service timed out, removing service.", service_id);
+
+              if (const auto cb_it = registered_callbacks_.find(service_id); cb_it != registered_callbacks_.end()) {
+                timed_out_services.emplace_back(service_id, cb_it->second);
+              }
+
+              it = endpoint_map_.erase(it);
+            } else {
+              // No timeout, go to next
+              ++it;
+            }
           }
+        }
+      }
+
+      for (const auto service_id : services_to_claim) {
+        ClaimService(service_id);
+      }
+
+      for (const auto &[service_id, callbacks] : timed_out_services) {
+        // Drop service from discovery, so that it will get rediscovered later.
+        service_discovery->DropService(service_id);
+
+        for (const auto &cb : callbacks) {
+          cb->OnServiceDisconnected(service_id);
         }
       }
     }
@@ -203,6 +259,9 @@ void ServiceIOImpl::RunIo() {
               spdlog::warn("Got transaction with unknown type");
             }
             break;
+          case datatypes::MessageType::RPC_RESPONSE:
+            HandleRpcResponseMessage(header, payload_buffer, header->payload_size);
+            break;
           default: spdlog::warn("Got message of unknown type"); break;
         }
       }
@@ -211,25 +270,27 @@ void ServiceIOImpl::RunIo() {
 }
 
 void ServiceIOImpl::ClaimService(uint16_t service_id) {
-  std::unique_lock lk{state_mutex_};
-  if (!endpoint_map_.contains(service_id)) {
-    // Cannot try to claim a service which was not even discovered
-    spdlog::error("[ID={}] Tried to claim a service which was not in the endpoint map", service_id);
-    return;
+  {
+    std::unique_lock lk{state_mutex_};
+    if (!endpoint_map_.contains(service_id)) {
+      // Cannot try to claim a service which was not even discovered
+      spdlog::error("[ID={}] Tried to claim a service which was not in the endpoint map", service_id);
+      return;
+    }
+    const auto &state = endpoint_map_.at(service_id);
+
+    // Check, if we recently sent the claim. If not, try again
+    auto now = std::chrono::steady_clock::now();
+
+    auto diff = std::chrono::duration_cast<std::chrono::microseconds>(now - state->last_claim_sent_);
+    if (diff < std::chrono::microseconds(1000)) {
+      return;
+    }
+
+    // Set it here, in case of error we also don't want to retry too often
+    state->last_claim_sent_ = now;
+    state->claimed_successfully_ = false;
   }
-  const auto &state = endpoint_map_.at(service_id);
-
-  // Check, if we recently sent the claim. If not, try again
-  auto now = std::chrono::steady_clock::now();
-
-  auto diff = std::chrono::duration_cast<std::chrono::microseconds>(now - state->last_claim_sent_);
-  if (diff < std::chrono::microseconds(1000)) {
-    return;
-  }
-
-  // Set it here, in case of error we also don't want to retry too often
-  state->last_claim_sent_ = now;
-  state->claimed_successfully_ = false;
 
   std::string my_ip{};
   uint16_t my_port;
@@ -301,19 +362,15 @@ void ServiceIOImpl::HandleClaimMessage(xbot::datatypes::XbotHeader *header, cons
 
 void ServiceIOImpl::HandleDataMessage(xbot::datatypes::XbotHeader *header, const uint8_t *payload, size_t payload_len) {
   uint16_t service_id = header->service_id;
-  {
-    std::unique_lock lk{state_mutex_};
-    if (!endpoint_map_.contains(service_id)) {
-      spdlog::debug("[ID={}] Got data from an unknown service, dropping it", service_id);
-      return;
-    }
-    if (!endpoint_map_.at(service_id)->claimed_successfully_) {
-      spdlog::debug("[ID={}] Got data from an unclaimed service, dropping it.", service_id);
-      return;
-    }
+  std::unique_lock lk{state_mutex_};
+  if (!endpoint_map_.contains(service_id)) {
+    spdlog::debug("[ID={}] Got data from an unknown service, dropping it", service_id);
+    return;
   }
-  const auto &ptr = endpoint_map_.at(service_id);
-
+  if (!endpoint_map_.at(service_id)->claimed_successfully_) {
+    spdlog::debug("[ID={}] Got data from an unclaimed service, dropping it.", service_id);
+    return;
+  }
   // Notify callbacks for that service
   if (const auto it = registered_callbacks_.find(service_id); it != registered_callbacks_.end()) {
     for (const auto &cb : it->second) {
@@ -397,8 +454,6 @@ void ServiceIOImpl::HandleConfigurationRequest(xbot::datatypes::XbotHeader *head
     return;
   }
 
-  const auto &ptr = endpoint_map_.at(service_id);
-
   // Notify callbacks for that service
   bool configuration_handled = false;
   if (const auto it = registered_callbacks_.find(service_id); it != registered_callbacks_.end()) {
@@ -414,6 +469,28 @@ void ServiceIOImpl::HandleConfigurationRequest(xbot::datatypes::XbotHeader *head
         "[ID={}] service requires configuration, but no handler provided any configuration. "
         "The service won't start.",
         service_id);
+  }
+}
+
+void ServiceIOImpl::HandleRpcResponseMessage(xbot::datatypes::XbotHeader *header, const uint8_t *payload,
+                                             size_t payload_len) {
+  const uint16_t service_id = header->service_id;
+  const uint16_t call_id    = header->arg2;
+  const uint8_t  status     = header->arg1;
+
+  std::unique_lock lk{state_mutex_};
+  if (!endpoint_map_.contains(service_id)) {
+    spdlog::debug("[ID={}] Got RPC response from unknown service, dropping", service_id);
+    return;
+  }
+  if (!endpoint_map_.at(service_id)->claimed_successfully_) {
+    spdlog::debug("[ID={}] Got RPC response from unclaimed service, dropping", service_id);
+    return;
+  }
+  if (const auto it = registered_callbacks_.find(service_id); it != registered_callbacks_.end()) {
+    for (const auto &cb : it->second) {
+      cb->OnRpcResponse(service_id, call_id, status, payload, payload_len);
+    }
   }
 }
 

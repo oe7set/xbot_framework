@@ -1,0 +1,23 @@
+{
+  "gpios": [
+    {
+      "direction": "input",
+      "id": 6,
+      "line": "GPIO6",
+      "name": "Input GPIO6"
+    },
+    {
+      "direction": "input",
+      "id": 7,
+      "line": "GPIO7",
+      "name": "Input GPIO7"
+    }
+  ],
+  "i2c": [
+    {
+      "bus": "I2C2",
+      "id": 0,
+      "name": "I2C2"
+    }
+  ]
+}

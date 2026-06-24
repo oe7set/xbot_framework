@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xbot-service-interface-py"
+version = "0.1.3"
+description = "Python service interface for the xBot Framework — connect to xBot services over UDP without code generation"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Clemens Elflein" }]
+requires-python = ">=3.10"
+dependencies = ["cbor2>=6.1.1"]
+keywords = ["robotics", "xbot", "udp", "service-interface", "embedded"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Hardware",
+]
+
+[project.urls]
+Homepage = "https://github.com/xtech/xbot_framework"
+Repository = "https://github.com/xtech/xbot_framework"
+"Bug Tracker" = "https://github.com/xtech/xbot_framework/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["xbot_service_interface*"]
+
+[tool.setuptools.package-data]
+"xbot_service_interface" = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[project.scripts]
+xbot-shell = "xbot_service_interface.shell:main"
+xbot-logs  = "xbot_service_interface.log_receiver:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+shell = ["ipython>=9.13.0", "rich>=15.0.0", "heatshrink2>=0.5"]
